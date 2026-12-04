@@ -6,20 +6,6 @@
 #include <Arduino.h>
 #include <Wire.h>
 
-// ============================================================
-// DISPLAY MANAGER
-// 16x2 I2C LCD via PCF8574 backpack
-//
-// Wiring (ESP8266):
-//   VCC -> 3.3V
-//   GND -> GND
-//   SDA -> D2 (GPIO4)
-//   SCL -> D1 (GPIO5)
-//
-// Common I2C addresses: 0x27 or 0x3F
-// Use I2C scanner sketch to find yours.
-// ============================================================
-
 class DisplayManager
 {
 public:

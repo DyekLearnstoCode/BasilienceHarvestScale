@@ -3,22 +3,6 @@
 
 #include <Arduino.h>
 
-// Basilience app logo (app/src/main/res/drawable/basiliencelogosvg.xml),
-// reproduced here as inline SVG so the WiFi setup portal doesn't need any
-// external image request - this page is served with no real internet
-// access behind it. Group transforms mirror that vector drawable's own
-// centerGroup/animationGroup exactly (translate(0,34), then scale(0.72)
-// around pivot 190.5,156).
-//
-// Only the SINGLE darkest shading layer (#11320B) is included here, not
-// all three the app itself layers together - the full three-layer
-// version (~9KB of path data) made this the single largest HTTP response
-// this device ever serves, on a chip with roughly 40-50KB of free heap
-// once WiFi + LittleFS + the setup portal's own DNS/HTTP servers are all
-// resident, and was the confirmed cause of the setup page rendering as a
-// blank white background (the response being cut off mid-transfer,
-// before the actual form markup arrived). This single-tone silhouette is
-// still recognizably the mark, at roughly a third of the payload.
 const char LOGO_SVG[] PROGMEM = R"SVG(<svg viewBox="0 0 380 380" xmlns="http://www.w3.org/2000/svg">
 <g transform="translate(0,34)">
 <g transform="translate(190.5,156) scale(0.72) translate(-190.5,-156)">

@@ -1,113 +1,214 @@
-# Basilience Harvest Scale Firmware Guide
+# Basilience ESP8266 Harvest Scale: Documentation
 
-This document explains how the Basilience Harvest Scale firmware works, for a developer picking up this codebase who did not write it. It covers every source file in this repository.
+Sketch `BasilienceHarvestScale.ino` (display name "Basilience Harvest Scale v3"). Board: ESP8266.
 
-The Harvest Scale is a standalone digital scale used to weigh harvested crop from a Basilience fogponics (a misting-based hydroponics method) grow chamber. It is a separate physical device from the main grow-chamber controller, which runs different firmware (BasilienceFirmware_V2, on an ESP32). This scale runs on cheaper ESP8266 hardware and talks to the same Firebase backend, but as its own independent device with its own identity.
+## 1. What the scale does
 
-## 1. What this device is and what hardware it uses
+The Harvest Scale is a small standalone digital scale. A farmer puts the harvested basil on the platform, the scale waits until the weight is steady, saves the weight, and sends it to Firebase. In the Basilience app, **Add Harvest** can then read that weight instead of typing it.
 
-The scale is built on an ESP8266 microcontroller. Three pieces of hardware are wired to it.
+It is a separate device from the ESP32 main controller. It has its own identity in Firebase. Its access list is borrowed from the grow chamber it is paired to.
 
-**HX711 load cell amplifier.** A load cell by itself only outputs a tiny, noisy electrical signal. The HX711 chip amplifies that signal and converts it into a digital reading the ESP8266 can read over two wires. In this firmware, DOUT is wired to pin D5 (GPIO14) and SCK (the clock line) is wired to pin D6 (GPIO12). These pins are set as `HX711_DOUT_PIN` and `HX711_SCK_PIN` near the top of `BasilienceHarvestScale.ino`.
+Main jobs:
 
-**The load cell itself.** This is the physical strain gauge that the platform sits on and that actually flexes (by a tiny, invisible amount) under weight. The firmware is calibrated for a load cell rated up to 20 kg (`MAX_WEIGHT_GRAMS`).
+- Weigh up to 20 kg with a load cell and an HX711 amplifier.
+- Show the state and the weight on a 16x2 LCD.
+- Decide by itself when a weight is final, and capture it once.
+- Keep a captured weight safely in flash until Firebase confirms it, even across a power cycle.
+- Show a live weight in Firebase every 5 seconds while idle.
+- Set up Wi-Fi from a phone without reflashing.
 
-**16x2 I2C LCD screen.** A two-line, sixteen-character-per-line display, connected through a PCF8574 "backpack" board that lets it talk over I2C (a two-wire bus) instead of needing many separate wires. SDA is on pin D2 (GPIO4) and SCL is on pin D1 (GPIO5). The firmware auto-detects the display at I2C address 0x27 or 0x3F, since different backpack boards ship with different default addresses.
+## 2. Hardware
 
-## 2. How weighing works, end to end
+| Part | Details |
+|---|---|
+| ESP8266 board | Any board with the D-pin labels used here (for example NodeMCU or Wemos D1 mini) |
+| HX711 amplifier | DOUT on D5 (GPIO14), SCK on D6 (GPIO12) |
+| Load cell | 20 kg rated (`MAX_WEIGHT_GRAMS` = 20000) |
+| LCD 16x2 with I2C backpack | SDA on D2 (GPIO4), SCL on D1 (GPIO5), address 0x27 (the display driver also tries 0x3F) |
 
-**Warm-up.** Right after boot, the firmware waits 30 seconds (`WARMUP_TIME_MS`) with the platform expected to be empty, before it does anything else with the load cell. Load cells and the HX711 chip both drift slightly as they warm up electrically and thermally right after power-on. Weighing immediately at power-on can give a reading that looks fine but is actually still settling. This wait used to be 60 seconds. It was shortened to 30 seconds as a deliberate but still cautious choice, since it is a one-time cost paid on every single power-on. If harvest weighings taken right after boot ever look drifted compared to ones taken later in the same session, that is a sign this value needs to go back up.
+## 3. Software structure
 
-**Taring.** Taring means telling the scale "whatever the platform reads right now is zero," so that only the weight of what gets placed on top of it counts. After warm-up, the firmware averages 30 raw readings (`TARE_SAMPLES`) and stores that average as the zero-offset. This must happen with the platform empty of any harvest item, which is why warm-up and taring both print reminders to keep the platform clear — the platform/tray itself stays on the load cell the whole time, so tare zeroes it out along with everything else in one step. An earlier version tried to separately compensate for the tray's own weight (a `PLATFORM_TARE_GRAMS` constant, folded into the tare offset by hand), on the assumption the tray got placed on *after* taring — but the tray was actually always present during tare, so that extra subtraction double-counted it and pinned every reading at a constant -50 g. Removed; plain `tare()` already handles it.
+| File | Responsibility |
+|---|---|
+| `BasilienceHarvestScale.ino` | Constants, `setup()` and `loop()`: warm-up, zeroing, stability detection, capture. |
+| `LoadCellManager` | Wraps the HX711 library. Starts the chip without hanging if it is missing, reads raw and averaged values with a timeout, tares, converts to grams with the calibration factor. |
+| `DisplayManager` | LCD screens: boot, warm-up countdown, taring, ready, weight, and two-line messages. |
+| `NetworkManager` | Wi-Fi connect and the setup portal (access point, DNS redirect, web pages). Credentials are stored in flash. |
+| `FirebaseManager` | Device identity, time sync, writing live weight, the pending measurement store and its sync. |
+| `LogoAsset.h` | Small inline logo used only by the setup web page. |
+| `Secrets.h.example` | Template for `Secrets.h`, which holds the Firebase key, database URL and this unit's secret. |
 
-**Taking a reading.** Once running, the main loop takes a new reading every 500 milliseconds (`READING_INTERVAL_MS`). Each reading is itself an average of 10 raw samples (`READING_SAMPLES`) from the HX711, run through the tare offset and the calibration factor to produce a weight in grams. Averaging multiple samples per reading reduces the effect of any single noisy sample.
+## 4. How weighing works
 
-**Zero deadband.** Even with an empty platform, tiny electrical noise means the raw weight will rarely read exactly 0.0. If a reading falls within plus or minus 5 grams of zero (`ZERO_DEADBAND_GRAMS`), the firmware simply forces it to exactly 0. Separately, small negative readings between 0 and -20 grams (a value written directly in `loop()`, not a named constant) are also clamped to 0, since some negative drift near zero is normal load cell behavior rather than a real negative weight.
+### 4.1 Boot sequence
 
-**Display value.** The LCD shows `reportedGrams` — the raw per-cycle weight (`get_units(READING_SAMPLES)`, already averaged over 10 samples) until the stability buffer described in section 3 has collected a full set of real samples, and the plain average of that buffer from then on (`stabilityAverageGrams()`). Ordinary cycle-to-cycle HX711 noise (a few tenths of a gram on this load cell) meant the same physical object could show a slightly different number moment to moment, or a different number on the LCD than what actually got synced a moment later — averaging real recent samples removes that once something has actually been sitting long enough to have a buffer's worth of readings. `displayWeightGrams` is set to `reportedGrams` each cycle so the "Saved:"/"Pending Sync" messages and the normal weighing screen always show the exact same number, to 1 decimal place. It stops updating once a load is captured (see section 3) or while an earlier measurement is still waiting to sync, so the screen holds on a status message instead of drifting with noise on an unchanged load.
+1. Start the LCD and show the boot screen.
+2. Start the HX711 with a timeout. If it is not found, show "HX711 ERROR" but keep going so Wi-Fi setup still works.
+3. Set the calibration factor.
+4. Mount the flash file system (LittleFS) and recover any measurement that was saved but not yet synced.
+5. Connect to Wi-Fi with the saved credentials. If that fails, open the setup portal. The scale keeps working locally while it waits.
+6. If Wi-Fi is connected, start Firebase.
+7. **Warm-up** with an empty platform (section 4.2).
+8. **Tare** (section 4.3).
+9. Show READY.
 
-## 3. How the scale decides a weight is "final," and what happens to it then
+### 4.2 Warm-up
 
-The firmware does not act on every reading. It waits until it is confident someone has placed an item and it has settled, then **captures** it once automatically. This works in three stages, using the raw (per-cycle) weight to decide *when* it's stable:
+The load cell and the HX711 drift a little as they warm up. The scale watches the empty platform for at least 30 seconds (`WARMUP_MIN_TIME_MS`) and at most 60 seconds (`WARMUP_TIME_MS`). After the minimum, every 3 seconds it checks a window of 5 readings. The check passes when the spread and the drift between windows are both within 8 g (`ZERO_BASELINE_MAX_SPREAD_GRAMS`). Three passes in a row end the warm-up early. Otherwise it stops at 60 seconds. The LCD shows the remaining time.
 
-**Minimum weight threshold.** Nothing is tracked for stability until the weight rises above 50 grams (`UPLOAD_MIN_GRAMS`). Below that, the firmware treats the platform as empty.
+### 4.3 Taring and software zero
 
-**Stability check.** Once above the threshold, the firmware keeps a rolling buffer of the last 6 readings (`STABLE_READINGS`). It checks the difference between the highest and lowest value in that buffer. If that spread is 10 grams or less (`STABLE_THRESHOLD_GRAMS`), the readings are considered "stable," meaning the item has stopped moving or settling on the platform. This buffer is also what `reportedGrams` (section 2) averages once it's full, and what actually gets captured once confirmed below — not the single raw reading from whichever exact cycle the hold timer happens to expire on.
+At boot the scale averages 30 raw samples (`TARE_SAMPLES`) as the zero point.
 
-**Hold time.** The first moment the readings become stable, the firmware starts a timer. It does not capture immediately. It waits for the readings to stay stable for a further 3 seconds (`STABLE_HOLD_MS`) before actually capturing. This avoids capturing a false "settled" reading that was really just a brief pause while someone was still adjusting the item on the platform.
+After that, the scale keeps its zero accurate by itself. When an object that was captured is removed, the scale waits for the platform to settle empty (1.5 s, `EMPTY_SETTLE_MS`), collects 9 readings (`ZERO_BASELINE_SAMPLES`) and, if they are steady (spread within 8 g), updates a **software zero bias** to their median. A bias larger than 100 g (`MAX_SOFTWARE_ZERO_ABS_GRAMS`) is refused and the previous zero is kept. The display shows "ZEROING..." while this runs, and it is cancelled at once if a new load appears.
 
-**Capture ≠ upload.** Once all three conditions are met, the stability buffer's average weight is *captured*: written to flash immediately (`FirebaseManager::stagePendingMeasurement()`) and only THEN is `capturedThisLoad` set true. Network/Firebase availability plays no part in whether the physical measurement exists — a version of this firmware briefly removed this altogether (uploaded directly and, if Firebase happened to be unreachable at that exact moment, just showed "OFFLINE" and moved on with nothing ever written anywhere) before it was brought back for exactly this reason: a weighing taken while genuinely offline was otherwise lost unless someone manually typed it into the app. The firmware then makes a best-effort attempt to sync that captured measurement to RTDB right away; if Firebase is ready and the write succeeds, the LCD shows "SAVED". If not, the measurement stays safely persisted on flash (a "pending" measurement) and the LCD shows "PENDING" instead — it is retried automatically (see below) with nothing lost, including across a power cycle.
+### 4.4 Reading the weight
 
-**Pending sync retry.** `loop()` checks, every cycle, whether Wi-Fi is connected but Firebase isn't ready yet — if the retry cooldown (`FIREBASE_RETRY_INTERVAL_MS`, 30 seconds) has elapsed AND the platform is currently empty, it re-attempts `firebase.begin()` (see section 5 for why this is gated on the platform being empty). Whenever Firebase *is* ready and a measurement is still pending, it attempts to sync that pending measurement — this part is never gated on the platform being empty, since it's just a fast RTDB write, not the multi-second `firebase.begin()` sequence. The pending record on flash is only ever cleared once Firebase actually confirms the write succeeded — never before, and never simply because time has passed.
+- A new reading every 300 ms (`READING_INTERVAL_MS`), each averaged from 3 HX711 samples (`READING_SAMPLES`).
+- The software zero bias is subtracted. Negative values are treated as 0.
+- A 3-sample **median filter** removes single spikes.
+- A **zero deadband** of 5 g forces tiny values near zero to exactly 0.
+- Checks: an HX711 timeout, a NaN or infinite value, a value above 20 kg ("OVERLOAD") and a value below -1000 g each show an error and skip the reading.
 
-**Idempotent retry.** Every retry of a given pending measurement writes to the exact same RTDB path, `devices/{deviceId}/harvestScale/harvests/{measurementId}`, via `setJSON()` — never `pushJSON()`. The measurementId (`"HS_<chipId>_<sequence>"` — the device's own `ESP.getChipId()` plus a monotonic counter persisted to flash independently of the pending record) is generated exactly once, offline, the moment the measurement is captured (`FirebaseManager::generateMeasurementId()`, called from inside `stagePendingMeasurement()`), and travels with the pending record from then on. This closes an ambiguous-outcome gap a naive `pushJSON()`-based retry would have: if a push actually reached RTDB but its success response was lost on the way back, the firmware would believe it failed, retry, and — because `pushJSON()` mints a brand-new key every call — end up with two RTDB entries for the same physical weighing. With `setJSON()` to a fixed, stable path, any number of retries land on the same node.
+### 4.5 Deciding a weight is final
 
-**One measurement at a time.** This is a single-platform scale, not a multi-entry offline queue: while a captured measurement is still pending sync, a *different* physical load placed on the platform is not captured at all — its stability tracking simply doesn't run, and the LCD shows "PENDING / Check WiFi" instead of a live weight, since capturing it would either overwrite the still-unsynced measurement or require a queue this design deliberately avoids. Tracking resumes normally, from a completely clean buffer, the moment the pending measurement clears.
+The scale does not act on every reading. It captures a weight once, when it is sure.
 
-**Resetting after removal.** The stability buffer, hold timer, and `capturedThisLoad` all reset the moment the platform transitions from having a load (≥50g) to being empty again — regardless of whether that load ever actually got captured. A load pulled off mid-sample or mid-hold requires an entirely fresh set of 6 samples and a fresh 3-second hold if placed back down; it can never inherit partial progress from the load that was just removed. A still-pending (unsynced) measurement is a separate, flash-persisted concept and is *not* affected by this reset — it survives the platform emptying, and survives a reboot.
+1. **Minimum weight**: nothing is tracked below 50 g (`UPLOAD_MIN_GRAMS`). Below that the platform counts as empty.
+2. **Stability**: it keeps the last 5 readings (`STABLE_READINGS`). They are stable when the highest minus the lowest is 10 g or less (`STABLE_THRESHOLD_GRAMS`).
+3. **Hold**: once stable, the weight must stay stable for 1.5 seconds (`STABLE_HOLD_MS`).
+4. **Capture**: the average of the buffer is the captured weight. It is written to flash first, and only then does the scale try to send it.
 
-**Resetting after a change without full removal.** The platform doesn't have to be fully emptied for the scale to notice something changed. If the weight moves more than 10 grams (`STABLE_THRESHOLD_GRAMS`) away from what was last captured — in either direction — the scale treats it as a new total and re-opens the stability/hold check for it, without needing the platform cleared and reloaded from scratch first. This restack only re-opens once the previous captured measurement has actually finished syncing (see "one measurement at a time" above) — a still-pending measurement blocks restack the same way it blocks a brand-new load. Both `liveWeight` (see section 5) and the LCD itself follow the same logic: they freeze once a load is captured or blocked-pending, and unfreeze the moment tracking genuinely re-opens.
+The LCD shows WEIGHING... "Hold still" while tracking, then SAVED or PENDING with the weight.
 
-## 4. Wi-Fi setup
+### 4.6 One measurement at a time
 
-The firmware does not have a Wi-Fi network name or password built into it. An earlier version of this code had a real home router password hardcoded directly into the source file, which is a security problem since source code often ends up in version control. The current approach, handled by `NetworkManager`, works like this.
+While a captured weight is still waiting to sync, a different object on the platform is not captured. The LCD shows "PENDING Check WiFi". Tracking restarts from a clean buffer when the pending weight clears.
 
-On boot, it looks for previously saved Wi-Fi credentials in the chip's flash storage (a small file system called LittleFS that persists even when the power is off). If it finds credentials and can connect with them, it proceeds normally.
+### 4.7 Restack
 
-If there are no saved credentials, or the saved network cannot be reached, the scale starts its own Wi-Fi access point named "Basilience-Scale-Setup." Connecting a phone or laptop to that network and browsing to `http://192.168.4.1/` (or often having a setup page pop up automatically, since the firmware also runs a small DNS server that redirects all lookups to itself) shows a simple form to enter the real Wi-Fi network name and password. Submitting the form saves the credentials to flash and restarts the device, which then tries to connect using them.
+If the weight on the platform changes by more than 25 g (`RESTACK_THRESHOLD_GRAMS`) away from the captured value without the platform being emptied, for example when more basil is added, the scale re-opens tracking and captures the new total. It keeps the same measurement id, so the record is updated and not duplicated.
 
-Importantly, this setup process does not block the rest of the device. The scale keeps weighing locally the whole time it is waiting for someone to complete Wi-Fi setup. Only Firebase sync is unavailable until a network is connected — and even then, a captured measurement is never lost, just held as pending (see section 3). If the connection later drops while running normally, the firmware retries reconnecting every 30 seconds rather than freezing to retry constantly.
+### 4.8 Removing the object
 
-## 5. Cloud connection
+When the platform goes back below 50 g the stability buffer and hold timer reset. If the load had been captured, the scale starts the zeroing step (section 4.3). An unsynced measurement is not affected: it stays in flash and survives power loss.
 
-The scale uploads data to Firebase's Realtime Database, but it does not use a single master password shared across the whole system. An earlier version used what is called a Database Secret, a project-wide key that bypasses every security rule for the entire database, not just this one device. That has been replaced with a per-device identity, handled by `FirebaseManager`.
+## 5. Wi-Fi setup
 
-Here is the flow. Each physical scale is given its own unique secret, generated once and registered with the backend ahead of time. On its very first boot, the scale sends that secret (along with its Wi-Fi MAC address) to a Cloud Function called `deviceAuthBootstrap` over an encrypted connection. If the secret checks out, the function hands back a Firebase custom token scoped only to that one device's own little slice of the database. The scale exchanges that for a working session and saves the resulting refresh token to flash, so on every later boot it can restore its identity from that saved token instead of sending the original secret again. The original secret is only read from the firmware source once, on a completely fresh device. If a refresh token restores successfully but the separately-stored device ID is missing or corrupt (two independent flash files), the firmware does not treat that as a successful login — it falls through to a fresh bootstrap instead, which re-resolves and re-persists the device ID server-side, rather than risking every subsequent read/write going to a malformed path.
+The scale has no Wi-Fi name or password in its code.
 
-`firebase.begin()` is no longer boot-only: `loop()` retries it automatically (cooldown-gated to 30 seconds, `FIREBASE_RETRY_INTERVAL_MS`) whenever Wi-Fi is connected but Firebase isn't ready yet, so a transient failure or a device that boots before Wi-Fi is even available can still recover without a power cycle. This retry is also gated on the platform being empty: `firebase.begin()` does NTP sync plus a full TLS auth handshake and can genuinely block for several seconds to over ten. Running it while an item is actively being weighed would starve HX711 sampling for that whole span — the stability hold timer (`STABLE_HOLD_MS`) keeps counting on wall-clock time regardless, so the very first sample taken *after* the block could satisfy it immediately, without ever having actually observed the object holding still across that gap. Restricting the retry to "platform empty" (below `UPLOAD_MIN_GRAMS`) means it can only ever run between weighings, never during one — and a measurement that's already captured-and-pending is completely unaffected either way, since it's already durably on flash and syncs via the separate, fast, non-blocking path described above.
+- On boot it loads saved credentials from flash (LittleFS). It tries up to 20 times, 500 ms apart.
+- If there are none, or they fail, it starts its own network **Basilience-Scale-Setup**. A phone that joins it can open `http://192.168.4.1/` (a DNS server redirects every address there, so many phones open the page by themselves). The page has a form for the real network name and password. After submitting, the credentials are saved and the scale reconnects.
+- Other pages: `/status` (progress), `/pending` (shows a measurement that has not synced yet) and `/pending/discard` (lets a person discard it).
+- The scale keeps weighing while it waits for setup. Only Firebase sync is unavailable.
+- If a working connection drops, it retries every 5 seconds and opens the setup portal after 30 seconds of being disconnected.
 
-Because this whole process relies on validating a security certificate, and the ESP8266 has no built-in clock hardware (unlike the ESP32 controller, which has an RTC), every boot starts thinking it is January 1st 1970 until something sets the clock. The firmware fixes this by syncing time from an NTP time server before attempting to connect to Firebase, since a certificate that looks "not valid yet" from the device's point of view will otherwise cause the secure connection to fail. That same synced clock is what timestamps a captured measurement (see below) — if it genuinely isn't available yet at the moment of capture, the timestamp is stored as `0` rather than a fabricated value, UNLESS it can be safely reconstructed later: if the clock syncs before that same pending measurement finishes syncing, and the measurement was captured during this same boot (not recovered from flash after a reboot — `millis()` resets on every reboot, so there's no way to relate an old boot's uptime to this one's), the firmware works backward from the now-known sync time and the elapsed device uptime since capture to fill in a real `capturedAt`. If the device reboots before that reconstruction can happen, `capturedAt` stays `0` for good — the app is expected to treat that as "capture time unverifiable," never as "just captured" (see the Basilience app's `HarvestScaleReading.effectiveTimestampEpochSec()`).
+## 6. Cloud connection
 
-Once connected, two kinds of data go up:
+### 6.1 Identity
 
-- **Live weight.** The current weight is written to `devices/{deviceId}/harvestScale/liveWeight` every 5 seconds. This just overwrites the same single value each time, so it does not pile up records. It is throttled to once every 5 seconds (rather than every 500ms reading) because Firebase network calls are slow on this chip, and calling them that often would overload it and can cause crashes. It stops updating (freezes at whatever it last showed) once a load has been captured, or while an earlier measurement is still pending sync, so it doesn't keep wiggling with ordinary sensor noise next to a number that's already settled — see the "resetting after a change without full removal" note in section 3 for when it starts updating again.
-- **Confirmed harvest measurement.** When the stability and hold-time checks described in section 3 confirm a final reading, it is captured to flash immediately (assigned a stable `measurementId` at that exact moment — see section 3), then synced (immediately if possible, or on a later retry) as a record at `devices/{deviceId}/harvestScale/harvests/{measurementId}`. It contains the weight in grams and kilograms, `capturedAt` (epoch seconds when the physical measurement was confirmed — or reconstructed, or `0`; see section 5), `syncedAt` (epoch seconds when this record was actually written here — can be well after `capturedAt` if the device was offline in between), `uptimeMs` (device uptime at capture, for diagnostics), and the `measurementId` itself. This only happens once per item; while unsynced, no other item can be captured on top of it (see section 3, "one measurement at a time").
+Each scale has its own secret. It does not use the project-wide database secret.
 
-## 6. How this scale is tied to one grow-chamber device
+1. On a fresh unit, the scale sends its MAC address and its secret over HTTPS to the `deviceAuthBootstrap` Cloud Function. If they match, the function returns a Firebase custom token for this device only.
+2. The scale signs in and saves the **refresh token** and its device id in flash. Later boots restore the identity from the refresh token, without sending the secret again.
+3. If the refresh token works but the saved device id is missing, the scale does a fresh bootstrap instead of risking writes to a wrong path.
 
-This scale does not have its own independent owner or set of authorized users. Instead, its permissions are borrowed entirely from whichever grow-chamber device it is paired to.
+Registering a new scale (done once, on the backend):
 
-In the backend (see `regenerateSmsRecipients` in `functions/index.js`), each scale's device record carries a `parentDeviceId` field pointing at the grow-chamber device it belongs to. Whenever that grow-chamber device's own access list changes (someone is added or removed, ownership changes, and so on), the same access list is copied over to the scale automatically. This means the person who physically set up the scale, or whoever's Wi-Fi credentials are stored on it, has no bearing on who can see its data. Access always flows from the paired grow-chamber device.
+1. Generate a long random secret for the unit.
+2. Choose a device id, for example `BSLN-SCALE-0001`.
+3. In the Realtime Database, set `/provisioning/{MAC without colons}/deviceToken` to that device id.
+4. Store the hash of the secret in Firestore `deviceCredentials/{deviceId}`.
+5. Put the key, database URL and secret in `Secrets.h` (copy of `Secrets.h.example`).
+6. Erase the flash before flashing a unit that previously held another secret, so no old refresh token remains.
 
-Pairing itself is set from the grow-chamber device's side, through a `harvestScaleId` field on that device's record, not from the scale itself. If a scale is re-paired to point at a different grow-chamber device, the backend updates `parentDeviceId` on the scale to match, pushes the new device's access list onto it, and clears out the access list left over from the old pairing so that old access does not linger.
+### 6.2 Time
 
-## 7. Settings a developer would actually need to change
+The ESP8266 has no clock, so each boot starts in 1970. Secure connections fail when the clock is wrong, so the scale syncs time from an NTP server before it connects. The same clock stamps a captured measurement. If the clock is not available at capture time the stamp is stored as 0, and the app treats 0 as "capture time unknown". If the clock syncs before the same measurement is uploaded in the same boot, the scale works backward from the uptime to fill in a real capture time.
 
-These are the named constants near the top of `BasilienceHarvestScale.ino`, and what each one actually controls in practice.
+### 6.3 Reconnecting
 
-- **`HX711_DOUT_PIN`, `HX711_SCK_PIN`**: which physical pins the HX711 amplifier is wired to. Only change these if the wiring changes.
-- **`LCD_I2C_ADDRESS`, `LCD_COLS`, `LCD_ROWS`**: the display's I2C address and its size in characters. The firmware already tries both 0x27 and 0x3F automatically, so this constant mainly matters if a different-sized display is used.
-- **`CALIBRATION_FACTOR`** (currently 124.64): this is the number of raw HX711 counts that equal one gram, on this specific load cell and amplifier pairing. It is found by placing a known weight on the platform, comparing the raw reading to the expected weight, and solving for the factor. The comment in the code notes it was refined from an earlier value of 128.17 using a known 196 gram weight that measured as 190.6 grams. This needs to be redone (following the same process) any time the physical load cell or HX711 board is replaced, since it is specific to that exact piece of hardware.
-- **`TARE_SAMPLES`** (30): how many raw samples get averaged together when zeroing the scale. A higher number gives a more stable zero point but makes the tare step at boot take slightly longer.
-- **`READING_SAMPLES`** (10): how many raw samples get averaged into each individual weight reading during normal operation. Raising this smooths out noise further but makes each reading take a bit longer to compute.
-- **`HX711_TIMEOUT_MS`** (1500): how long, in milliseconds, the firmware will wait for the HX711 chip to signal it has a reading ready before giving up and reporting a read failure. This matters mainly for detecting a disconnected or faulty HX711.
-- **`READING_INTERVAL_MS`** (500): how often, in milliseconds, the main loop takes a new weight reading and updates the LCD. This is the base "tick rate" of the whole weighing process.
-- **`WARMUP_TIME_MS`** (30000, i.e. 30 seconds): how long the firmware waits after boot, with the platform expected empty, before trusting the load cell's readings. See section 2 for why this exists.
-- **`ZERO_DEADBAND_GRAMS`** (5.0): the window around zero, in grams, inside which a reading gets forced to exactly 0 instead of showing tiny noise values.
-- **`MAX_WEIGHT_GRAMS`** (20000, i.e. 20 kg): the overload cutoff, matching the load cell's rated capacity. Readings above this are rejected as an overload rather than trusted.
-- **`UPLOAD_MIN_GRAMS`** (50.0): the minimum weight, in grams, before the firmware considers something to actually be sitting on the platform and starts tracking it for a possible upload.
-- **`STABLE_THRESHOLD_GRAMS`** (10.0): how much the readings in the stability buffer are allowed to spread apart (highest minus lowest) and still count as "stable."
-- **`STABLE_READINGS`** (6): how many of the most recent readings are checked together for that stability spread.
-- **`STABLE_HOLD_MS`** (3000, i.e. 3 seconds): once readings first become stable, how long they must stay stable before the firmware actually captures the measurement.
-- **`FIREBASE_RETRY_INTERVAL_MS`** (30000, i.e. 30 seconds): the cooldown between automatic retries of `firebase.begin()` while Wi-Fi is connected but Firebase isn't ready yet. See section 5.
-- **`FB_API_KEY`, `FB_DATABASE_URL`, `HARVEST_SCALE_DEVICE_SECRET`**: the Firebase project's public API key, the database's URL, and this individual scale's one-time bootstrap secret described in section 5. These no longer live in the `.ino` — they're defined in `Secrets.h`, a gitignored file you create locally by copying `Secrets.h.example` and filling in real values. The secret must be generated and registered on the backend before a new scale unit can connect at all, following the steps documented in `Secrets.h.example`.
+`loop()` retries Firebase every 30 seconds (`FIREBASE_RETRY_INTERVAL_MS`) when Wi-Fi is connected but Firebase is not ready. The retry runs only while the platform is empty, because it can block for several seconds and would otherwise disturb a weighing. A pending measurement is synced separately, every 3 seconds, with a quick single write, and that is allowed at any time.
 
-## 8. File-by-file reference
+### 6.4 What is written
 
-- **`BasilienceHarvestScale.ino`**: the main sketch. Holds all the tunable constants covered above, wires the pin assignments, and contains `setup()` (boot sequence: display, load cell init, local storage mount, Wi-Fi connect, Firebase connect, warm-up, tare) and `loop()` (the repeating read-display-capture-sync cycle described in sections 2 and 3).
-- **`LoadCellManager.h` / `LoadCellManager.cpp`**: wraps the third-party HX711 library. Handles safely starting up the HX711 chip without hanging forever if it is not actually connected, taking raw and averaged readings, taring, storing the calibration factor, and converting raw readings into a weight in grams.
-- **`FirebaseManager.h` / `FirebaseManager.cpp`**: manages the scale's secure identity with Firebase, described in section 5, and the capture/sync pipeline described in section 3. Handles the one-time secret bootstrap, syncing time over NTP so TLS certificate checks succeed, saving and restoring the refresh token from flash, mounting local storage independently of any of that (`beginLocalStorage()`), persisting/recovering a pending measurement across reboots, and sending live weight and confirmed measurements to the Realtime Database.
-- **`DisplayManager.h` / `DisplayManager.cpp`**: drives the 16x2 I2C LCD. Provides the different screens the device shows at each stage (boot splash, warm-up countdown, taring, ready, live weight, and error messages), and detects which I2C address the display is actually on.
-- **`NetworkManager.h` / `NetworkManager.cpp`**: manages the Wi-Fi connection described in section 4. Loads and saves credentials to flash, attempts to connect, and if that fails, runs the "Basilience-Scale-Setup" access point and web form so a new network can be provisioned without reflashing the device.
-- **`LogoAsset.h`**: a single-color inline SVG (a small vector image, small enough to embed directly in code) of the Basilience logo, used only inside the Wi-Fi setup portal's web form so that page has some branding without needing to fetch an image from the internet, since the setup portal by definition has no real internet connection behind it yet. It intentionally only includes one of the three color layers the full app logo uses, to keep it small enough that the ESP8266's limited memory can serve it reliably.
-- **`Secrets.h.example`**: tracked template for `Secrets.h`, the file that actually holds `FB_API_KEY`, `FB_DATABASE_URL`, and `HARVEST_SCALE_DEVICE_SECRET`. Copy this to `Secrets.h` in the same folder and fill in real values — `Secrets.h` is listed in `.gitignore` and must never be committed, since it holds this device's live credentials.
+| Path | Content |
+|---|---|
+| `devices/{deviceId}/harvestScale/liveWeight`, `lastSeen` | Current weight and the time it was written, updated every 5 seconds while idle. It is not written while a load is being tracked or captured. |
+| `devices/{deviceId}/harvestScale/harvests/{measurementId}` | One record per confirmed measurement: `grams`, `kg`, `capturedAt` (epoch seconds, may be 0), `syncedAt`, `uptimeMs` and `measurementId`. |
+
+The `measurementId` has the form `HS_<chipId>_<sequence>`. It is created once, offline, when the measurement is captured. A retry writes to the same path with `setJSON`, so a retry can never create a second entry, even if the first write succeeded but the confirmation was lost.
+
+The pending measurement is stored as small files in LittleFS (grams, capture time, uptime and id). They are deleted only after Firebase confirms the write.
+
+## 7. Pairing with a grow chamber
+
+The scale has no owner of its own. In the app, an Admin pairs it from the device list (`Pair Harvest Scale`), which sets `harvestScaleId` on the controller's device record. A Cloud Function then copies the controller's access list to the scale (`parentDeviceId`), and removes the old access if the scale is paired somewhere else.
+
+In the app, **Add Harvest** reads the newest record from `harvestScale/harvests` and lets the user accept it. The harvest is saved with source `SCALE`, together with the scale device id, the measurement id and the capture time.
+
+## 8. LCD messages
+
+| Message | Meaning |
+|---|---|
+| Basilience boot screen | Starting |
+| Warm-up with seconds | Warming up, keep the platform empty |
+| Taring | Setting zero |
+| READY / Place harvest | Waiting for an object |
+| WEIGHING... / Hold still | Object detected, waiting for a steady weight |
+| Saving... | Sending to Firebase |
+| SAVED and weight | Confirmed in Firebase |
+| PENDING and weight | Saved in flash, waiting to sync |
+| PENDING / Check WiFi | A measurement is waiting and the platform is empty or another object is on it |
+| ZEROING... | Updating the zero after removal |
+| Setup Mode / Join: Basilience-Scale-Setup | Wi-Fi setup portal is open |
+| HX711 ERROR, Read timeout, Bad reading | Load cell wiring or chip problem |
+| OVERLOAD / Max: 20 kg | Weight above the limit |
+| Save failed! | The measurement could not be written to flash |
+
+## 9. Settings you may need to change
+
+All are constants at the top of `BasilienceHarvestScale.ino`.
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `CALIBRATION_FACTOR` | 112.21 | Raw counts per gram for this load cell and HX711. Find it again with a known weight whenever the load cell or the HX711 board is replaced. |
+| `TARE_SAMPLES` | 30 | Samples averaged for the boot tare. |
+| `READING_SAMPLES` | 3 | Samples averaged per reading. |
+| `READING_INTERVAL_MS` | 300 | Time between readings. |
+| `HX711_TIMEOUT_MS` | 1500 | How long to wait for the HX711 before an error. |
+| `WARMUP_MIN_TIME_MS` / `WARMUP_TIME_MS` | 30000 / 60000 | Shortest and longest warm-up. |
+| `WARMUP_STABILITY_WINDOW`, `WARMUP_REQUIRED_CONSECUTIVE_PASSES` | 5, 3 | Warm-up checks. |
+| `ZERO_DEADBAND_GRAMS` | 5.0 | Values this close to zero show as 0. |
+| `MAX_WEIGHT_GRAMS` | 20000 | Overload limit. |
+| `UPLOAD_MIN_GRAMS` | 50.0 | Minimum weight to start tracking. |
+| `STABLE_THRESHOLD_GRAMS` | 10.0 | Allowed spread for "stable". |
+| `STABLE_READINGS` | 5 | Readings in the stability buffer. |
+| `STABLE_HOLD_MS` | 1500 | How long the weight must stay stable. |
+| `RESTACK_THRESHOLD_GRAMS` | 25.0 | Change that re-opens tracking. |
+| `EMPTY_SETTLE_MS` | 1500 | Wait after removal before zeroing. |
+| `ZERO_BASELINE_SAMPLES`, `ZERO_BASELINE_MAX_SPREAD_GRAMS`, `MAX_SOFTWARE_ZERO_ABS_GRAMS` | 9, 8.0, 100.0 | Zeroing checks. |
+| `FIREBASE_RETRY_INTERVAL_MS` | 30000 | Cooldown between Firebase reconnect attempts. |
+| `PENDING_SYNC_RETRY_INTERVAL_MS` | 3000 | Cooldown between pending sync attempts. |
+
+Calibration steps: put a known weight on the platform after a normal start, compare the displayed grams with the true weight, and multiply `CALIBRATION_FACTOR` by (displayed / true). Repeat once to check.
+
+## 10. Building and flashing
+
+1. Install the Arduino IDE and the ESP8266 board package.
+2. Install these libraries: HX711, LiquidCrystal I2C and the Firebase Arduino Client Library (`Firebase_ESP_Client`). LittleFS, the Wi-Fi, web server, DNS server and HTTP client parts come with the ESP8266 core.
+3. Copy `Secrets.h.example` to `Secrets.h` and fill in your values. Do not share `Secrets.h`.
+4. Select your ESP8266 board and open `BasilienceHarvestScale.ino`.
+5. Upload. Open the Serial Monitor at 115200 baud to read the `[SCALE]`, `[WARMUP]`, `[ZERO]`, `[FB]` and `[PERF]` log lines.
+
+## 11. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| "HX711 ERROR" at boot | DOUT and SCK wiring (D5, D6), power to the HX711, and the load cell wires. |
+| Weight is off by a constant amount | The tare. Restart with an empty platform. Check that nothing touches the platform. |
+| Weight is off in proportion | `CALIBRATION_FACTOR`. Calibrate again. |
+| Never captures | The weight stays below 50 g, or the readings keep changing more than 10 g. Check for vibration. |
+| Always PENDING | No Wi-Fi, no Firebase, or the secret is not registered. Open `/pending` on the setup page to see the waiting measurement. |
+| "Firebase FAILED" | The secret or the provisioning entry is wrong, or the clock could not sync. |
+| Setup page does not open | Join `Basilience-Scale-Setup` and browse to `http://192.168.4.1/`. |
